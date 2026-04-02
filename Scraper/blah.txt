@@ -1,0 +1,530 @@
+from ddgs import DDGS
+import requests, subprocess, json, re, wikipedia
+
+model = "phi3"
+ollama_route = "http://localhost:11434/api/generate"
+
+# INSTRUCTIONS
+def generate_intructions(user_prompt):
+    return f"""
+Return ONLY a JSON array (Python list) of search query strings.
+Return ONLY a JSON array.
+
+DO NOT use markdown.
+DO NOT wrap in ``` blocks.
+Rules:
+- NO explanations
+- NO extra text
+- ONLY a list
+
+User query: "{user_prompt}"
+
+Example:
+["example query 1", "example query 2"]
+Based on {user_prompt}, return a Python list and ONLY a list(no explanation, headings, conclusion, or whatnot) of strings of suitable Google ready search queries to get context on what the user is asking. If the user's query doesn't need any search queries, return an empty list. E.g: 1. User query --> "How many houses does the world's richest man have?" Example response --> ["Who is the world's richest man?", "How many houses does the world's richest man have?", "Overview of all the houses owned by the world's richest man", "Comparison between the number of houses the world's richest man has and other billionaires", "When where the houses of the worls'd richest man built and bought?"] 2. User query --> "Hello! How are you?" Example response --> [] 3. User query --> "Explain the solar system llike I'm five." Example response --> ["In-depth explanation of the solar system", "Common facts on the solar system"] 4. User query --> "How many words have I typed or spoken in this chat?" Example response --> [] 5. User query --> "best budget phones 2026" Example response --> [ "best budget smartphones 2026 review", "top cheap phones specs comparison 2026", "budget phones price performance analysis" ] Note: Your job isn't to answer the user's query or adapt to their tone. Your job is just to return a Python list containing appropriate searches needed for that task. You MUST return a LIST. NO EXPLANATIONS. NO EXTRA TEXT.
+"""
+
+
+# 🧠 NON-STREAM VERSION (SAFE)
+def generate_query(user_prompt, model=model):
+    print("Generation started")
+
+    prompt = generate_intructions(user_prompt)
+
+    try:
+        response = requests.post(
+            ollama_route,
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False
+            },
+            timeout=30
+        )
+
+        data = response.json()
+
+        # 🧠 Debug (very important)
+        print("RAW RESPONSE:", data)
+
+        if "response" not in data:
+            print("⚠️ No 'response' key in Ollama output")
+            return []
+
+        text = data["response"].strip()
+
+        # 🔥 Clean + parse
+        try:
+            parsed = json.loads(text.replace("'", '"'))
+            if isinstance(parsed, list):
+                return parsed
+        except Exception as e:
+            print("⚠️ JSON parse error:", e)
+
+        print("⚠️ Failed to parse LLM output. Returning empty list.")
+        return []
+
+    except Exception as error:
+        print(f"❌ Request error: {error}")
+        return []
+
+
+# 🌊 STREAMING VERSION (SEPARATE!)
+def generate_query_stream(user_prompt, model=model):
+    print("Streaming started")
+
+    prompt = generate_intructions(user_prompt)
+
+
+    buffer = ""
+
+    try:
+        with requests.post(
+            ollama_route,
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": True
+            },
+            stream=True,
+            timeout=60
+        ) as r:
+
+            for line in r.iter_lines():
+                if line:
+                    chunk = json.loads(line.decode("utf-8"))
+                    token = chunk.get("response", "")
+                    buffer += token
+
+                    # 👇 real-time output
+                    print(token, end="", flush=True)
+
+        print("\n")
+
+        # 🔥 Parse final buffer
+        try:
+            parsed = json.loads(buffer.replace("'", '"'))
+            return parsed if isinstance(parsed, list) else []
+        except Exception as e:
+            print("⚠️ Could not parse streamed output:", e)
+            return []
+
+    except Exception as error:
+        print(f"❌ Streaming error: {error}")
+        return []
+
+# TEXT EXTRACTION
+def extract_list_from_text(text):
+    if not text:
+        return []
+
+    # 🔥 Remove markdown code blocks
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+
+    # 🔥 Find first [ ... ] block
+    match = re.search(r"\[.*?\]", text, re.DOTALL)
+
+    if not match:
+        print("⚠️ No list found in output")
+        return []
+
+    list_str = match.group(0)
+
+    # 🔥 Parse safely
+    try:
+        return json.loads(list_str.replace("'", '"'))
+    except Exception as e:
+        print("⚠️ JSON parse error:", e)
+        return []
+
+def extract_list_from_output(text):
+    # Find the first [...] block (non-greedy)
+    match = re.search(r"\[.*?\]", text, re.DOTALL)
+    
+    if not match:
+        return []
+
+    raw_list = match.group(0)
+
+    try:
+        return json.loads(raw_list)  # Proper parsing
+    except json.JSONDecodeError:
+        return []
+# DIRECT NON-STREAMING LOOP
+def generate_query_with_subprocess(user_prompt, model=model):
+    print("Started subprocess generation")
+    prompt = generate_intructions(user_prompt)
+    process = subprocess.Popen(["ollama", "run", model], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    process.stdin.write(prompt)
+    process.stdin.close()
+    result = ""
+    for line in process.stdout:
+        result += f"{line} \n \n"
+    process.stdout.close()
+    new_result = extract_list_from_output(result)
+    return result, list(new_result)
+
+
+# 🧪 TEST LOOP
+def main_loop():
+#   question = "How many more titles does Floyd Mayweather have than Muhammad Ali?"
+    question = "Who are the richest people to ever live?"
+    try:
+        # 🔹 choose ONE:
+        result, other_result = generate_query_with_subprocess(question)
+        # result = generate_query_stream(question)
+
+    except Exception as error:
+        print(f"Error: {error}")
+        print("Starting Ollama manually...")
+
+        subprocess.run(["ollama", "run", model])
+        result, other_result = generate_query(question)
+
+    print("\nFinal Result:")
+    print(result, other_result)
+    for n in other_result:
+        print(wikipedia.summary(n, sentences=5))
+        
+
+
+if __name__ == "__main__":
+    main_loop()
+
+from ddgs import DDGS
+import wikipedia, requests, time, random
+from playwright.sync_api import sync_playwright
+from bs4 import BeautifulSoup
+
+# Use playwright stealth later
+USER_AGENTS = [
+    # Windows Chrome
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/119.0.0.0 Safari/537.36",
+
+    # Mac Chrome
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_5) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+
+    # Firefox
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
+
+    # Linux
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/118.0.0.0 Safari/537.36",
+] * 20  #
+BRIGHT_DATA_API_KEY = ""
+BANNED_SITES=["youtube.com", "facebook.com", "instagram.com"] #  Add sites that bright data requires premium features for
+BRAVE_API_KEY = ""
+
+def get_headers():
+    return {
+        "User-Agent": random.choice(USER_AGENTS),
+        "Accept-Language": "en-US,en;q=0.9"
+    }
+
+
+def search_ddgs(query, maxr=5):
+    results = []
+    try:
+        with DDGS() as ddgs:
+            for r in ddgs.text(query, max_results=maxr):
+                results.append({
+                    "id": f"ddgs_{r.get('title')}",
+                    "title": r.get("title"),
+                    "url": r.get("href"),
+                    "source": "ddgs", 
+                    "snippet": r.get("body")[:300],
+                    "content": r.get("body"),
+                })
+    except Exception as error:
+        print(f"DDGS error: { error }")
+    return results
+
+def search_brave(query, max_results=5, api_key=BRAVE_API_KEY):
+    url = "https://api.search.brave.com/res/v1/web/search"
+
+    headers = {
+        "Accept": "application/json",
+        "X-Subscription-Token": api_key,
+    }
+
+    params = {
+        "q": query,
+        "count": max_results
+    }
+
+    results = []
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=10)
+        data = response.json()
+
+        for item in data.get("web", {}).get("results", []):
+            results.append({
+                "id": f"brave_{item.get('title')}",
+                "title": item.get("title"),
+                "url": item.get("url"),
+                "source": "brave",
+                "snippet": item.get("description"),
+                "content": item.get("description"),  # short but useful
+            })
+
+    except Exception as e:
+        print(f"[BRAVE ERROR] {e}")
+
+    return results
+
+def wikipedia_context(query: str, max_titles:int = 5, summary_word_count: int =300):
+    """
+    Fetch contextual information from Wikipedia.
+
+    Args:
+        query (str): Topic to search
+        sentences (int): Number of summary sentences
+
+    Returns:
+        dict
+    """
+    try:
+        results = []
+        titles = wikipedia.search(query)[:max_titles]
+        for story_title in titles:
+            try:
+                page = wikipedia.page(story_title)
+                results.append({
+                        "id": f"wiki_{ story_title }",
+                        "source": "wikipedia",
+                        "title": page.title,
+                        "snippet": page.summary[:summary_word_count],
+                        "url": page.url,
+                        "content": page.content[:2000]
+                    })
+            except Exception as error:
+                print(f"Wikipedia error while processing { story_title }. Error: { error }")
+                continue
+        return results
+    except wikipedia.exceptions.DisambiguationError as e:
+        # Pick first option if ambiguous
+        try:
+            results = []
+            options =  e.options[:max_titles]
+            for option in options:
+                try:
+                    page = wikipedia.page(option)
+                    results.append({
+                        "id": f"wiki_{ option }",
+                        "source": "wikipedia",
+                        "title": page.title,
+                        "snippet": page.summary[:300],
+                        "url": page.url,
+                        "content": page.content[:2000]  
+                    })
+                except Exception as error:
+                    print(f"Error while processing { option }: { error }")
+        except Exception as inner_e:
+            print(f"[WIKI DISAMBIGUATION ERROR] {inner_e}")
+
+    except Exception as e:
+        print(f"[WIKI ERROR] {e}")
+
+    return {}
+
+
+def human_behavior(page, repeat: int = 3, url: str ='apples and dogs'):
+    behaviours = ['a', 'b', 'c', 'd', 'e']
+    for _ in range(random.randint((repeat - 1), (repeat + 1))):
+        behaviour = random.choice(behaviours)
+        if behaviour == 'a':
+            page.mouse.move(random.randint(0, 800), random.randint(0, 600))
+        elif behaviour == 'b':
+            page.mouse.wheel(0, random.randint(0, 800))
+        elif behaviour == 'c':
+            time.sleep(random.uniform(1, 3))
+        elif behaviour == 'd':
+            time.sleep(random.uniform(1, 3))
+            page.goto(url[random.randint(0, 1):random.randint(1, url.len())])
+            page.mouse.wheel(0, random.randint(0, 800))
+            page.goto(url)
+            page.mouse.move(random.randint(0, 800), random.randint(0, 600))
+        elif behaviour == 'e':
+            page.mouse.move(random.randint(0, 800), random.randint(0, 600))
+            time.sleep(random.uniform(1, 3))
+            page.goto(url[random.randint(0, 1):random.randint(1, len(url))])
+            time.sleep(random.uniform(1, 3))
+            page.mouse.wheel(0, random.randint(0, 800))
+            time.sleep(random.uniform(1, 3))
+            page.goto(url)
+            time.sleep(random.uniform(1, 3))
+            page.mouse.move(random.randint(0, 800), random.randint(0, 600))
+            time.sleep(random.uniform(1, 3))
+
+
+def is_suspicious(content: str):
+    """
+    Detect bot blocking / empty / suspicious responses
+    """
+    if not content or len(content.strip()) < 200:
+        return True
+
+    suspicious_keywords = [
+        "captcha",
+        "access denied",
+        "forbidden",
+        "blocked",
+        "verify you are human",
+        "cloudflare"
+    ]
+
+    content_lower = content.lower()
+    return any(keyword in content_lower for keyword in suspicious_keywords)
+
+
+def fetch_with_brightdata(url: str, api_key: str):
+    """
+    Fallback scraping using Bright Data proxy
+    """
+    proxy_url = f"http://{api_key}@zproxy.lum-superproxy.io:22225"
+
+    try:
+        response = requests.get(
+            url,
+            proxies={
+                "http": proxy_url,
+                "https": proxy_url
+            },
+            timeout=20
+        )
+        return response.text
+    except Exception as e:
+        print(f"[BRIGHT DATA ERROR] {e}")
+        return ""
+
+
+def scrape_site(url, api_key=BRIGHT_DATA_API_KEY):
+    scraped_data = []
+    with sync_playwright() as agent:
+        browser = agent.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+        context = browser.new_context(user_agent=random.choice(USER_AGENTS))
+        page = context.new_page()
+        TIMEOUT = 5000
+        try:
+            page.goto(url, timeout=TIMEOUT, wait_until="domcontentloaded")
+            page.wait_for_timeout(TIMEOUT)
+            human_behavior(page, 4, url=url)
+            content = page.content()
+            if is_suspicious(content) and api_key and url not in BANNED_SITES:
+                print(f"[FALLBACK] Using Bright Data for { url }")
+                soup = BeautifulSoup(content, "html.parser")
+                scraped_data.append({
+                        "url": url,
+                        "title": soup.title.string if soup.title else None,
+                        "content": soup.get_text(separator=" ", strip=True)[:5000],
+                        "snippet": soup.get_text(separator=" ", strip=True)[:300],
+                        "source":"playwright",
+                        "id": f"playwridght_{soup.title.string if soup.title else url}"
+                    })        
+            
+        except Exception as error:
+            print(f"Playwright error in { url } url: { error }")
+        browser.close()
+    return scraped_data
+
+def scrape_bing(query):
+    return scrape_site(f"https://www.bing.com/search?q={query}", api_key=None)
+
+def main_loop():
+    query = input("Enter search query: ").strip()
+    if not query:
+        print("No query provided.")
+        return
+
+    all_results = []
+
+    print("\n[1] Searching with DDGS...")
+    ddgs_results = search_ddgs(query, maxr=5) or []
+    print(f"Found {len(ddgs_results)} DDGS results")
+
+    print("\n[2] Fetching Wikipedia context...")
+    wiki_results = wikipedia_context(query) or []
+    print(f"Found {len(wiki_results)} Wikipedia results")
+
+    all_results.extend(wiki_results)
+
+    print("\n[3] Searching with Brave...")
+    brave_results = search_brave(query=query, max_results=5, api_key=BRAVE_API_KEY) or []
+    print(f"Found {len(brave_results)} Brave results")
+
+    print("\n[4] Scraping Bing...")
+ 
+    scraped = scrape_bing(query, api_key="")  # No Bright Data
+
+    if not scraped:
+        print(" -> Failed or blocked")
+        
+
+    for item in scraped:
+        if is_suspicious(item.get("content", "")):
+            print(" -> Suspicious content skipped")
+            continue
+
+        all_results.append(item)
+        print(" -> Success")
+
+        # Small delay to mimic human behavior
+        time.sleep(random.uniform(1, 3))
+
+    print("\n[4] Final Results Summary")
+    print(f"Total collected items: {len(all_results)}\n")
+
+    for i, res in enumerate(all_results, 1):
+        print(f"{i}. {res.get('title')}")
+        print(f"   Source: {res.get('source')}")
+        print(f"   URL: {res.get('url')}")
+        print(f"   Snippet: {res.get('snippet')[:150]}")
+        print("-" * 60)
+
+    return all_results
+
+if __name__ == "__main__":
+    main_loop()
+
+# summarize_context()
+import subprocess
+
+model = 'gemma3'
+
+def summarize_context(text):
+    pipe = subprocess.PIPE
+    INSTRUCTIONS = f""" Generate a summary of the following context in about {.5 * len(text) if len(text) > 20 else 20} words: { text } """
+    process = subprocess.Popen(["ollama", "run", model], stdin=pipe, stdout=pipe, text=True, bufsize=1)
+    process.stdin.write(INSTRUCTIONS)
+    process.stdin.close()
+    result = ""
+    for line in process.stdout:
+        result += f"{line}\n"  
+    process.stdout.close()
+    return result
+
+# He scrapes the 'web'! Get it?  
+from query_generator import generate_query_with_subprocess
+from url_generator import *
+from summarizer import *
+import random
+
+ENGINES = ["ddgs"*5, "brave"*2, "bing"]
+def scrape_web(query):
+    generate_query_with_subprocess(query)
+    results = []
+    engine = random.choice(ENGINES)
+    if engine == "ddgs":
+        results = search_ddgs(query=query, maxr=5)
+    elif engine == "brave":
+        results = search_brave(query=query, max_results=5, api_key=BRAVE_API_KEY)
+    elif engine == "bing":
+        results = scrape_bing(query)
+    final_scrape = summarize_context(results)
+    return final_scrape
+
+
+      I pasted like four files. Add playwright-stealth, remove bing, expand the banned sites, and improve the code. I'll get a Brave Search API in the meantime.    
+
+
